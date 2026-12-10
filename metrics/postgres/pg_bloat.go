@@ -28,18 +28,21 @@ type dbBloat struct {
 // expected = live tuples * (per-tuple overhead (24 B) + average row width from pg_stats)
 const tableBloatQuery = `
 SELECT n.nspname, c.relname, greatest(0,
-	pg_relation_size(c.oid) - (c.reltuples * (24 + coalesce(w.width, 0)))::bigint)
+	pg_relation_size(c.oid) - (c.reltuples * (24 + w.width))::bigint)
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
-LEFT JOIN (
-	SELECT schemaname, tablename, sum((1 - coalesce(null_frac, 0)) * coalesce(avg_width, 0)) AS width
-	FROM pg_stats GROUP BY 1, 2
-) w ON w.schemaname = n.nspname AND w.tablename = c.relname
-WHERE c.relkind = 'r' AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') AND c.reltuples > 0`
+LEFT JOIN LATERAL (
+	SELECT sum((1 - coalesce(s.null_frac, 0)) * coalesce(s.avg_width, 0)) AS width
+	FROM pg_attribute a
+	LEFT JOIN pg_stats s ON s.schemaname = n.nspname AND s.tablename = c.relname AND s.attname = a.attname AND NOT s.inherited
+	WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+	HAVING count(s.attname) = count(*)
+) w ON true
+WHERE c.relkind = 'r' AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') AND c.reltuples > 0 AND w.width IS NOT NULL`
 
 const indexBloatQuery = `
 SELECT n.nspname, ct.relname, ci.relname, greatest(0,
-	pg_relation_size(ci.oid) - (ci.reltuples * (12 + coalesce(k.width, 0)))::bigint)
+	pg_relation_size(ci.oid) - (ci.reltuples * (12 + k.width))::bigint)
 FROM pg_index i
 JOIN pg_class ci ON ci.oid = i.indexrelid
 JOIN pg_class ct ON ct.oid = i.indrelid
@@ -49,10 +52,10 @@ LEFT JOIN LATERAL (
 	SELECT sum((1 - coalesce(s.null_frac, 0)) * coalesce(s.avg_width, 0)) AS width
 	FROM unnest(string_to_array(i.indkey::text, ' ')::int[]) AS col(attnum)
 	JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = col.attnum
-	LEFT JOIN pg_stats s ON s.schemaname = n.nspname AND s.tablename = ct.relname AND s.attname = a.attname
-	WHERE col.attnum > 0
+	LEFT JOIN pg_stats s ON s.schemaname = n.nspname AND s.tablename = ct.relname AND s.attname = a.attname AND NOT s.inherited
+	HAVING count(s.attname) = i.indnatts
 ) k ON true
-WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') AND ci.reltuples > 0`
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') AND ci.reltuples > 0 AND k.width IS NOT NULL`
 
 func collectBloat(ctx context.Context, db *sql.DB, log logger.Logger) *dbBloat {
 	b := &dbBloat{}
