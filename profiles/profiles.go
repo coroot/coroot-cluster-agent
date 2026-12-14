@@ -3,6 +3,7 @@ package profiles
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"hash/fnv"
 	"io"
@@ -154,6 +155,8 @@ func (ps *Profiles) scrape(profileType string, addr *url.URL) (*profile.Profile,
 }
 
 func (ps *Profiles) diff(serviceName string, labels Labels, source Source, profileType string, p *profile.Profile) {
+	hashes := mergeSamples(p)
+	labelsHash := labels.Hash()
 	for i, st := range p.SampleType {
 		cumulative := false
 		switch profileType {
@@ -174,64 +177,97 @@ func (ps *Profiles) diff(serviceName string, labels Labels, source Source, profi
 
 		st.Type = fmt.Sprintf("%s:%s_%s:%s", source, profileType, st.Type, st.Unit)
 
-		samples := map[uint64]*profile.Sample{}
-		for _, s := range p.Sample {
-			h := fnv.New64a()
-			for _, location := range s.Location {
-				for _, line := range location.Line {
-					if line.Function == nil {
-						continue
-					}
-					_, _ = h.Write([]byte(line.Function.Name))
-					_, _ = h.Write([]byte(line.Function.Filename))
-					_, _ = h.Write([]byte(fmt.Sprintf("%d", line.Line)))
-				}
-			}
-			hash := h.Sum64()
-			if samples[hash] == nil {
-				samples[hash] = s
-			} else {
-				samples[hash].Value[i] += s.Value[i]
-			}
-		}
-
-		if len(samples) < len(p.Sample) {
-			p.Sample = p.Sample[:0]
-			for _, s := range samples {
-				p.Sample = append(p.Sample, s)
-			}
-			p.Compact()
-		}
-
 		if !cumulative {
 			continue
 		}
 
-		hasPrev := true
 		key := ProfileKey{
 			ServiceName: serviceName,
-			LabelsHash:  labels.Hash(),
+			LabelsHash:  labelsHash,
 			ProfileType: st.Type,
 		}
+		// The cache is replaced rather than updated, so stacks that are gone from the profile do not pile up.
+		current := make(map[uint64]int64, len(p.Sample))
 		ps.prevCacheLock.Lock()
-		if ps.prevCache[key] == nil {
-			ps.prevCache[key] = map[uint64]int64{}
-			hasPrev = false
-		}
-		for hash, s := range samples {
+		prev, hasPrev := ps.prevCache[key]
+		for j, s := range p.Sample {
 			value := s.Value[i]
-			prev := ps.prevCache[key][hash]
-			ps.prevCache[key][hash] = value
+			current[hashes[j]] = value
 			if !hasPrev {
 				continue
 			}
-			if value-prev >= 0 {
-				value -= prev
+			// A value below the previous one means the counter was reset: report the current value as is.
+			if d := value - prev[hashes[j]]; d >= 0 {
+				s.Value[i] = d
 			}
-			s.Value[i] = value
 		}
+		ps.prevCache[key] = current
 		ps.prevCacheLock.Unlock()
 	}
+}
+
+// mergeSamples merges the samples of p that have the same stack, summing all their values,
+// and returns the stack hash of every remaining sample in p.Sample order.
+// Sample labels are not part of the key: Go heap profiles keep a separate sample
+// for every allocation size (the "bytes" label) of the same stack.
+func mergeSamples(p *profile.Profile) []uint64 {
+	locationHashes := make(map[*profile.Location]uint64, len(p.Location))
+	indexes := make(map[uint64]int, len(p.Sample))
+	hashes := make([]uint64, 0, len(p.Sample))
+	merged := p.Sample[:0]
+	var buf [8]byte
+	h := fnv.New64a()
+	for _, s := range p.Sample {
+		h.Reset()
+		for _, location := range s.Location {
+			lh, ok := locationHashes[location]
+			if !ok {
+				lh = locationHash(location)
+				locationHashes[location] = lh
+			}
+			if lh == 0 {
+				continue
+			}
+			binary.LittleEndian.PutUint64(buf[:], lh)
+			_, _ = h.Write(buf[:])
+		}
+		hash := h.Sum64()
+		if idx, ok := indexes[hash]; ok {
+			first := merged[idx]
+			for i, v := range s.Value {
+				first.Value[i] += v
+			}
+			continue
+		}
+		indexes[hash] = len(merged)
+		hashes = append(hashes, hash)
+		merged = append(merged, s)
+	}
+	clear(p.Sample[len(merged):])
+	p.Sample = merged
+	return hashes
+}
+
+// locationHash returns 0 for a location without symbolized lines, so such locations do not affect the stack hash.
+func locationHash(location *profile.Location) uint64 {
+	h := fnv.New64a()
+	var buf [8]byte
+	symbolized := false
+	for _, line := range location.Line {
+		if line.Function == nil {
+			continue
+		}
+		symbolized = true
+		_, _ = h.Write([]byte(line.Function.Name))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(line.Function.Filename))
+		binary.LittleEndian.PutUint64(buf[:], uint64(line.Line))
+		_, _ = h.Write(buf[:])
+	}
+	if !symbolized {
+		return 0
+	}
+	return h.Sum64()
 }
 
 func (ps *Profiles) upload(serviceName string, labels Labels, p *profile.Profile) error {
